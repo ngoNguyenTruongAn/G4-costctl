@@ -1,40 +1,6 @@
-"""list — list AWS resources by type, filter by tag / missing-tag.
-
-WHAT YOU MUST BUILD
--------------------
-Support 4 resource types: ec2, rds, s3, volume.
-Each takes:
-- `want` — list of (key, value) tag pairs the resource MUST have
-- `missing` — list of tag keys the resource MUST NOT have
-
-Print a formatted table to stdout. Test cases are in tests/test_list.py.
-
-HELPERS YOU CAN USE
--------------------
-From commands._common:
-  parse_kv(s) -> (k, v)            # "Owner=alice" -> ("Owner", "alice")
-  tags_to_dict(items) -> dict       # boto3 [{"Key","Value"}] -> {k: v}
-  tags_match(tags, want, missing) -> bool
-
-AWS APIS YOU'LL NEED
---------------------
-- EC2: ec2.describe_instances() with get_paginator
-- RDS: rds.describe_db_instances(), then list_tags_for_resource(ResourceName=arn)
-- S3:  s3.list_buckets(), then get_bucket_tagging(Bucket=name)
-       (catch ClientError when bucket has no tagging config — treat as {})
-- EBS: ec2.describe_volumes() with get_paginator
-
-EXPECTED OUTPUT FORMAT (when run from CLI)
-------------------------------------------
-    EC2 Environment=dev — 1 found:
-    ------------------------------------------------------------------------------
-      i-0abc123def456789a       t3.micro       running       Environment=dev
-
-VERIFY
-------
-    pytest tests/test_list.py -v
-"""
+"""list — list AWS resources by type, filter by tag / missing-tag."""
 import boto3
+from botocore.exceptions import ClientError
 
 from commands._common import parse_kv, tags_to_dict, tags_match
 
@@ -42,38 +8,61 @@ from commands._common import parse_kv, tags_to_dict, tags_match
 def _list_ec2(want, missing):
     """List EC2 instances matching tag filters.
 
-    Args:
-        want: list of (key, value) tag pairs that must all match
-        missing: list of tag keys that must NOT be present
-
     Returns:
         list of (instance_id, instance_type, state, tags_dict) tuples
     """
-    raise NotImplementedError("TODO: implement _list_ec2 — see test_list.py for expected behavior")
+    ec2 = boto3.client("ec2")
+    rows = []
+    paginator = ec2.get_paginator("describe_instances")
+    for page in paginator.paginate():
+        for reservation in page["Reservations"]:
+            for inst in reservation["Instances"]:
+                state = inst["State"]["Name"]
+                if state in ("terminated", "shutting-down"):
+                    continue
+                tags = tags_to_dict(inst.get("Tags", []))
+                if tags_match(tags, want, missing):
+                    rows.append((inst["InstanceId"], inst["InstanceType"], state, tags))
+    return rows
 
 
 def _list_rds(want, missing):
-    """Same shape as _list_ec2 but for RDS DB instances.
-
-    Note: RDS tags require a separate API call per DB:
-        rds.list_tags_for_resource(ResourceName=db['DBInstanceArn'])
+    """List RDS DB instances matching tag filters.
 
     Returns:
         list of (db_id, db_class, db_status, tags_dict) tuples
     """
-    raise NotImplementedError("TODO: implement _list_rds")
+    rds = boto3.client("rds")
+    rows = []
+    paginator = rds.get_paginator("describe_db_instances")
+    for page in paginator.paginate():
+        for db in page["DBInstances"]:
+            tag_list = rds.list_tags_for_resource(ResourceName=db["DBInstanceArn"])["TagList"]
+            tags = tags_to_dict(tag_list)
+            if tags_match(tags, want, missing):
+                rows.append((db["DBInstanceIdentifier"], db["DBInstanceClass"], db["DBInstanceStatus"], tags))
+    return rows
 
 
 def _list_s3(want, missing):
     """List S3 buckets matching tag filters.
 
-    Note: get_bucket_tagging raises ClientError if no tagging config exists
-    for that bucket. Treat that as an empty tags dict, not an error.
-
     Returns:
         list of (bucket_name, "bucket", "active", tags_dict) tuples
     """
-    raise NotImplementedError("TODO: implement _list_s3")
+    s3 = boto3.client("s3")
+    rows = []
+    buckets = s3.list_buckets().get("Buckets", [])
+    for bucket in buckets:
+        name = bucket["Name"]
+        try:
+            tag_list = s3.get_bucket_tagging(Bucket=name)["TagSet"]
+            tags = tags_to_dict(tag_list)
+        except ClientError:
+            tags = {}
+        if tags_match(tags, want, missing):
+            rows.append((name, "bucket", "active", tags))
+    return rows
 
 
 def _list_volume(want, missing):
@@ -81,9 +70,17 @@ def _list_volume(want, missing):
 
     Returns:
         list of (volume_id, "<type>-<size>GB", state, tags_dict) tuples
-        e.g. ("vol-0abc", "gp2-100GB", "in-use", {"purpose": "practice"})
     """
-    raise NotImplementedError("TODO: implement _list_volume")
+    ec2 = boto3.client("ec2")
+    rows = []
+    paginator = ec2.get_paginator("describe_volumes")
+    for page in paginator.paginate():
+        for vol in page["Volumes"]:
+            tags = tags_to_dict(vol.get("Tags", []))
+            if tags_match(tags, want, missing):
+                label = f"{vol['VolumeType']}-{vol['Size']}GB"
+                rows.append((vol["VolumeId"], label, vol["State"], tags))
+    return rows
 
 
 DISPATCH = {
@@ -95,17 +92,18 @@ DISPATCH = {
 
 
 def run(args):
-    """Entry point called by costctl.py.
+    """Entry point called by costctl.py."""
+    want = [parse_kv(t) for t in args.tag]
+    missing = list(args.missing_tag)
 
-    Steps you should perform:
-      1. Convert args.tag (list of "k=v" strings) → want pairs via parse_kv
-      2. Use args.missing_tag (list of keys) as-is
-      3. Call DISPATCH[args.type](want, missing) → rows
-      4. Print a header line, separator, then one row per resource
+    rows = DISPATCH[args.type](want, missing)
 
-    Args set by argparse:
-        args.type         — one of "ec2", "rds", "s3", "volume"
-        args.tag          — list[str], each "key=value"
-        args.missing_tag  — list[str], each "key"
-    """
-    raise NotImplementedError("TODO: implement run() — see module docstring")
+    tag_str = ", ".join(f"{k}={v}" for k, v in want)
+    miss_str = ", ".join(f"missing:{k}" for k in missing)
+    filters = " ".join(filter(None, [tag_str, miss_str])) or "(no filter)"
+    print(f"{args.type.upper()} {filters} — {len(rows)} found:")
+    print("-" * 78)
+    for row in rows:
+        rid, rtype, state, tags = row
+        tag_display = ", ".join(f"{k}={v}" for k, v in tags.items())
+        print(f"  {rid:<30} {rtype:<15} {state:<15} {tag_display}")
